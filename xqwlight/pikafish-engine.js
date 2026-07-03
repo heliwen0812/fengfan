@@ -174,95 +174,123 @@ function getAssetBaseXqw() {
   return location.origin + path;
 }
 
-/* 启动引擎并发送初始化命令 (uci / isready) */
+/* 启动常驻引擎 —— 只创建一个 Worker，全程复用，绝不中途新建。
+ *
+ * onmessage 处理器只安装一次（常驻），按 reqId 把 done/error 派发给
+ * 当前活跃的搜索请求；stdout/info 等流式输出则实时转发给 UI 回调。
+ * 初始化就绪后跑一批 `uci` 命令以捕获引擎版本（id name）。 */
 PikafishUciSearch.prototype.startEngine = function() {
   var self = this;
   return new Promise(function(resolve, reject) {
-    if (self.engineReady && self.worker) {
+    if (self.workerReady && self.worker) {
       resolve();
       return;
     }
 
-    // 终止旧的 worker
-    if (self.worker) {
-      try { self.worker.terminate(); } catch(e) {}
-      self.worker = null;
+    // 首次创建常驻 worker
+    if (!self.worker) {
+      var worker = new Worker('pikafish-worker.js');
+      self.worker = worker;
+      self.workerReady = false;
+
+      worker.onmessage = function(ev) {
+        var msg = ev.data;
+        if (!msg || !msg.type) return;
+
+        switch (msg.type) {
+          case 'stdout':
+            self.stdoutBuffer.push(msg.text);
+            if (msg.text.indexOf('info ') === 0) self._parseInfo(msg.text);
+            if (self.onUciStdout) self.onUciStdout(msg.text);
+            if (msg.text.indexOf('bestmove ') === 0) self.bestmove = msg.text;
+            break;
+          case 'stderr':
+            if (self.onUciStderr) self.onUciStderr(msg.text);
+            break;
+          case 'debug':
+            if (self.onUciDebug) self.onUciDebug(msg.text);
+            break;
+          case 'ready':
+            self.workerReady = true;
+            self.engineReady = true;
+            if (self._onReady) { var cb = self._onReady; self._onReady = null; cb(); }
+            break;
+          case 'done':
+            // 仅结算与当前活跃请求匹配的完成消息
+            if (self._pending && msg.reqId === self._pending.reqId) {
+              var p = self._pending;
+              var uciMove = self._parseBestmove(self.bestmove);
+              self._clearPending();
+              if (uciMove) {
+                if (self.onUciStdout) self.onUciStdout('[UCI←] bestmove ' + uciMove);
+                p.resolve(uciToXqwMove(uciMove));
+              } else {
+                p.reject(new Error('未获取到 bestmove'));
+              }
+            }
+            break;
+          case 'error':
+            if (self._pending && msg.reqId === self._pending.reqId) {
+              var pe = self._pending;
+              self._clearPending();
+              pe.reject(new Error(msg.text));
+            } else if (self.onUciStderr) {
+              self.onUciStderr('[引擎] ' + msg.text);
+            }
+            break;
+        }
+      };
+
+      worker.onerror = function(ev) {
+        if (self._pending) {
+          var pw = self._pending;
+          self._clearPending();
+          pw.reject(new Error('Worker 错误: ' + ev.message));
+        }
+        if (self._onReady) { var cb2 = self._onReady; self._onReady = null; reject(new Error('Worker 错误: ' + ev.message)); }
+      };
     }
 
-    self.stdoutBuffer = [];
-    self.bestmove = "";
-
-    var worker = new Worker('worker.js');
-    self.worker = worker;
-
-    worker.onmessage = function(ev) {
-      var msg = ev.data;
-      if (!msg || !msg.type) return;
-
-      switch (msg.type) {
-        case 'stdout':
-          self.stdoutBuffer.push(msg.text);
-          if (self.onUciStdout) self.onUciStdout(msg.text);
-          // 检测 bestmove
-          if (msg.text.indexOf('bestmove ') === 0) {
-            self.bestmove = msg.text;
-          }
-          break;
-        case 'stderr':
-          if (self.onUciStderr) self.onUciStderr(msg.text);
-          break;
-        case 'debug':
-          if (self.onUciDebug) self.onUciDebug(msg.text);
-          break;
-        case 'ready':
-          self.engineReady = true;
-          resolve();
-          break;
-        case 'done':
-          self.engineReady = false;
-          break;
-        case 'error':
-          self.engineReady = false;
-          reject(new Error(msg.text));
-          break;
-      }
+    // 就绪后跑一批 uci 以捕获版本信息
+    self._onReady = function() {
+      self.worker.postMessage({ type: 'search', commands: ['uci'], reqId: -1 });
+      resolve();
     };
 
-    worker.onerror = function(ev) {
-      reject(new Error('Worker 错误: ' + ev.message));
-    };
-
-    // 发送初始化命令
-    worker.postMessage({
+    // 发送一次性初始化（wasm / engineJs / nnue）
+    self.worker.postMessage({
       type: 'init',
       wasmBinary: self.wasmBinary,
       engineJs: self.engineJs,
-      nnueData: self.nnueData,
-      commands: ["uci", "isready"]
+      nnueData: self.nnueData
     });
   });
+};
+
+/* 清理当前活跃请求（含超时定时器）*/
+PikafishUciSearch.prototype._clearPending = function() {
+  if (this._pending && this._pending.timeoutId) {
+    clearTimeout(this._pending.timeoutId);
+  }
+  this._pending = null;
 };
 
 /* 执行 UCI 搜索，返回 bestmove 对应的 xqwlight move */
 PikafishUciSearch.prototype.searchUci = function(fen, movesList, movetimeMs, hasStartFen) {
   var self = this;
 
-  // 1) 先作废上一次未结束的请求（如果有）
-  //    —— 上一个 worker 会被下面的代码 terminate，对应 Promise 主动 reject
-  //       避免旧请求长时间挂起，同时不向用户暴露"onAbort"误报
-  if (self._currentReject) {
-    var prevReject = self._currentReject;
-    var prevTimeoutId = self._currentTimeoutId;
-    if (prevTimeoutId) { clearTimeout(prevTimeoutId); self._currentTimeoutId = null; }
-    self._currentReject = null;
-    try { prevReject(new Error('__superseded__')); } catch (e) {}
+  // 1) 作废上一次尚未结算的请求（改设置 / 悔棋 / 重新开始触发的新搜索）。
+  //    常驻模式下不再 terminate worker —— 旧搜索是同步执行的，会自行结束
+  //    （go movetime 到时即停），其 done 消息会因 reqId 不匹配被丢弃。
+  if (self._pending) {
+    var prev = self._pending;
+    self._clearPending();
+    try { prev.reject(new Error('__superseded__')); } catch (e) {}
   }
 
   return new Promise(function(resolve, reject) {
-    // 2) 为本次请求分配唯一 id，并在闭包内捕获
+    // 2) 为本次请求分配唯一 id
     var myRequestId = ++self._nextRequestId;
-    self._currentRequestId = myRequestId;
-    self._currentReject = reject;
 
     // 构建 UCI 命令
     var commands = [];
@@ -291,110 +319,48 @@ PikafishUciSearch.prototype.searchUci = function(fen, movesList, movetimeMs, has
       if (self.onUciStdout) self.onUciStdout('[UCI→] ' + commands[i]);
     }
 
-    // 3) 终止旧 worker；它可能仍处于 WASM 初始化或搜索中
-    //    terminate() 后其残留消息（包括 onAbort）会被下面的 requestId 守卫过滤
-    if (self.worker) {
-      try { self.worker.terminate(); } catch(e) {}
-      self.worker = null;
-    }
-    self.engineReady = false;
+    // 3) 复用常驻 worker（绝不新建）。若尚未创建则先启动。
     self.stdoutBuffer = [];
     self.bestmove = "";
 
-    var worker = new Worker('worker.js');
-    self.worker = worker;
-
-    // 4) 包裹 resolve / reject：仅当本请求仍为"当前"请求时才真正结算状态
-    var settled = false;
-    function settleOnce(fn, arg) {
-      if (settled) return;
-      settled = true;
-      if (self._currentRequestId === myRequestId) {
-        self._currentRequestId = -1;
-        self._currentReject = null;
-        if (self._currentTimeoutId) { clearTimeout(self._currentTimeoutId); self._currentTimeoutId = null; }
-      }
-      try { fn(arg); } catch (e) { /* swallow */ }
-    }
-
-    worker.onmessage = function(ev) {
-      // 守卫：如果本 worker 已被新请求取代，丢弃这条残留消息
-      // 这是修复 onAbort 误报的关键 —— 旧 worker 终止时 Emscripten 仍可能
-      // postMessage 出 'onAbort:' 之类的 error，如果不被丢弃就会污染新搜索
-      if (self._currentRequestId !== myRequestId) return;
-      // 双重保险：worker 实例必须仍是当前激活的 worker
-      if (self.worker !== worker) return;
-
-      var msg = ev.data;
-      if (!msg || !msg.type) return;
-
-      switch (msg.type) {
-        case 'stdout':
-          self.stdoutBuffer.push(msg.text);
-          // 解析 info 行
-          if (msg.text.indexOf('info ') === 0) {
-            self._parseInfo(msg.text);
-          }
-          if (self.onUciStdout) self.onUciStdout(msg.text);
-          if (msg.text.indexOf('bestmove ') === 0) {
-            self.bestmove = msg.text;
-          }
-          break;
-        case 'stderr':
-          if (self.onUciStderr) self.onUciStderr(msg.text);
-          break;
-        case 'debug':
-          if (self.onUciDebug) self.onUciDebug(msg.text);
-          break;
-        case 'ready':
-          self.engineReady = true;
-          break;
-        case 'done':
-          self.engineReady = false;
-          // 解析 bestmove
-          var uciMove = self._parseBestmove(self.bestmove);
-          if (uciMove) {
-            if (self.onUciStdout) self.onUciStdout('[UCI←] bestmove ' + uciMove);
-            var xqwMove = uciToXqwMove(uciMove);
-            if (self.onUciStdout) self.onUciStdout('[调试] xqwMove=' + xqwMove + '  src=' + (xqwMove & 255) + '  dst=' + (xqwMove >> 8));
-            settleOnce(resolve, xqwMove);
-          } else {
-            settleOnce(reject, new Error('未获取到 bestmove'));
-          }
-          break;
-        case 'error':
-          self.engineReady = false;
-          // 若是 "onAbort" 且本请求已被取代，丢弃（不向用户报错）
-          if (self._currentRequestId !== myRequestId) return;
-          settleOnce(reject, new Error(msg.text));
-          break;
-      }
-    };
-
-    worker.onerror = function(ev) {
-      if (self._currentRequestId !== myRequestId) return;
-      if (self.worker !== worker) return;
-      settleOnce(reject, new Error('Worker 错误: ' + ev.message));
-    };
-
-    worker.postMessage({
-      type: 'init',
-      wasmBinary: self.wasmBinary,
-      engineJs: self.engineJs,
-      nnueData: self.nnueData,
-      commands: commands
-    });
-
-    // 添加超时保护：防止 Promise 永不 resolve
+    // 超时保护：防止 Promise 永不 resolve
     var timeoutMs = Math.max(movetimeMs + 15000, 30000);
     var timeoutId = setTimeout(function() {
-      if (self._currentRequestId !== myRequestId) return; // 已被新搜索取代
-      if (self.onUciStderr) self.onUciStderr('[错误] 搜索超时 (' + timeoutMs + 'ms)，强制终止');
-      try { worker.terminate(); } catch(e) {}
-      if (self.worker === worker) self.worker = null;
-      settleOnce(reject, new Error('搜索超时'));
+      if (!self._pending || self._pending.reqId !== myRequestId) return;
+      self._clearPending();
+      if (self.onUciStderr) self.onUciStderr('[错误] 搜索超时 (' + timeoutMs + 'ms)');
+      reject(new Error('搜索超时'));
     }, timeoutMs);
-    self._currentTimeoutId = timeoutId;
+
+    // 登记为当前活跃请求（onmessage 的 done/error 据此结算）
+    self._pending = {
+      reqId: myRequestId,
+      resolve: resolve,
+      reject: reject,
+      timeoutId: timeoutId
+    };
+
+    function dispatch() {
+      // 若在 startEngine 期间本请求已被更新的搜索取代，则放弃
+      if (!self._pending || self._pending.reqId !== myRequestId) return;
+      self.worker.postMessage({
+        type: 'search',
+        commands: commands,
+        reqId: myRequestId
+      });
+    }
+
+    // 常驻 worker 已就绪则直接派发；否则确保启动后再派发
+    if (self.workerReady && self.worker) {
+      dispatch();
+    } else {
+      self.startEngine().then(dispatch).catch(function(err) {
+        if (self._pending && self._pending.reqId === myRequestId) {
+          self._clearPending();
+          reject(err);
+        }
+      });
+    }
   });
 };
 
